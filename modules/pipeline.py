@@ -33,6 +33,7 @@ from datetime import datetime
 import numpy as np
 import soundfile as sf
 
+from modules import chorus
 from modules.clip_enhancer import ClipEnhancer
 from modules.effects import layer_clips, normalize_audio
 from modules.emotion import EmotionReport
@@ -64,6 +65,9 @@ class PipelineContext:
     # identifier is wired and the clip survives the quality gate.
     speaker_id: str = ""
     speaker_embedding: list = field(default_factory=list)
+    # Embedding of whoever just spoke, taken from the pre-buffer BEFORE any
+    # response plays, so the chorus can leave their own voice out.
+    listener_embedding: np.ndarray | None = None
 
 
 class TriggerPipeline:
@@ -99,6 +103,16 @@ class TriggerPipeline:
         # feels different even at the same emotion target. Higher = more
         # variety; lower = tighter emotional match.
         self.emotion_pool_size = ec.get("pool_size", 16)
+
+        # Own-voice exclusion + chorus variety (see modules/chorus.py).
+        sc = cfg.get("speaker", {}) or {}
+        self.identify_before_response = bool(sc.get("identify_before_response", True))
+        self.own_voice_threshold = float(sc.get("own_voice_threshold", 0.30))
+        self.own_voice_threshold_recent = float(sc.get("own_voice_threshold_recent", 0.20))
+        self.own_voice_recent_sec = float(sc.get("own_voice_recent_sec", 60.0))
+        pb = cfg.get("playback", {}) or {}
+        self.pitch_bands_hz = list(pb.get("chorus_pitch_bands_hz", [150.0, 210.0]) or [])
+        self.replay_cooldown_sec = float(pb.get("chorus_replay_cooldown_sec", 180.0))
 
         # Sleep state — "jetson sleep" pauses all trigger handling except
         # the wake command; "jetson wake up" resumes. In-memory ON PURPOSE:
@@ -148,6 +162,7 @@ class TriggerPipeline:
         try:
             self._stage_snapshot(ctx)
             self._stage_wake(ctx)
+            self._stage_identify_listener(ctx)
             self._stage_early_respond(ctx)
             self._stage_capture(ctx)
             self._stage_analyze(ctx)
@@ -289,6 +304,41 @@ class TriggerPipeline:
         except Exception:
             logger.exception("WLED wake stage failed (continuing)")
 
+    def _stage_identify_listener(self, ctx: PipelineContext):
+        """Embed the phrase that was just spoken, before any voice plays.
+
+        The pre-buffer already holds the visitor's "I love you", so ECAPA can
+        tell us who is standing at the mirror right now. The chorus uses this
+        to leave that person's saved clips out. If the encoder is off or
+        fails, the chorus falls back to the time-only guard (skip anyone
+        saved in the last ``own_voice_recent_sec`` seconds).
+        """
+        if not self.identify_before_response:
+            return
+        if self.speaker is None or not getattr(self.speaker, "enabled", False):
+            return
+        audio = ctx.pre_audio
+        if audio is None or len(audio) < int(0.5 * self.sample_rate):
+            return
+        try:
+            t0 = time.time()
+            ctx.listener_embedding = self.speaker.embed(audio, self.sample_rate)
+            logger.info("Listener identified from pre-buffer in %.0f ms",
+                         (time.time() - t0) * 1000.0)
+        except Exception:
+            logger.exception("Listener embedding failed — using time-only own-voice guard")
+            ctx.listener_embedding = None
+
+    def _own_voice_kwargs(self, ctx: PipelineContext, entries) -> dict:
+        return dict(
+            listener_embedding=ctx.listener_embedding,
+            own_voice_threshold=self.own_voice_threshold,
+            own_voice_threshold_recent=self.own_voice_threshold_recent,
+            recent_paths=chorus.recent_clip_paths(entries, self.own_voice_recent_sec),
+            pitch_bands_hz=self.pitch_bands_hz,
+            replay_cooldown_sec=self.replay_cooldown_sec,
+        )
+
     def _stage_early_respond(self, ctx: PipelineContext):
         """If memory has clips, start playback now in parallel with capture.
 
@@ -340,13 +390,18 @@ class TriggerPipeline:
             pinned_paths, _, _ = self._build_layered_picks(
                 live_entries, [], recent_n=1, random_n=0,
                 max_layers=1, min_q=min_q,
+                **self._own_voice_kwargs(ctx, live_entries),
             )
             if pinned_paths:
                 pick = pinned_paths[0]
             elif fallback_paths:
                 pick = random.choice(fallback_paths)
             else:
-                pick = live_entries[-1].path  # last resort: newest live
+                # Every live voice is the listener's own: stay silent rather
+                # than play them back to themselves.
+                logger.info("Response (early): skipped — only the listener's own voice in the pool")
+                ctx.responded_early = False
+                return
             logger.info("Response (early): SINGLE → %s", pick)
             self.wled.intimate()
             self._react_and_play_file(pick, valence=0.0, arousal=0.5)
@@ -368,6 +423,7 @@ class TriggerPipeline:
                 recent_n=recent_n, random_n=random_n,
                 max_layers=layers_cap, min_q=min_q,
                 chorus_dedup_threshold=dedup_thr,
+                **self._own_voice_kwargs(ctx, live_entries),
             )
             picks = sampled_paths + pinned_paths   # pinned at end → loudest
 
@@ -391,10 +447,14 @@ class TriggerPipeline:
                 logger.info(
                     "Response (early): LAYERED %d clips [%d pinned-recent + %d random "
                     "from %d distinct speakers, dropped %d below min_q=%.2f, "
-                    "centroid-dedup rejected %d (cos≥%.2f)]: %s",
+                    "centroid-dedup rejected %d (cos≥%.2f), own voice left out: %d "
+                    "speaker(s)/%d clip(s) [listener %s], pitch bands %s]: %s",
                     len(clips), info["pinned_count"], info["sampled_count"],
                     info["distinct_speakers"], info["dropped_low_q"], min_q,
                     info["embedding_rejects"], dedup_thr,
+                    info["own_voice_speakers"], info["own_voice_clips"],
+                    "identified" if info["listener_identified"] else "time-guard",
+                    info["pitch_bands"],
                     [p.split("/")[-1] for p in kept_paths])
                 self.wled.layered()
                 mixed = layer_clips(clips, self.sample_rate,
@@ -561,7 +621,8 @@ class TriggerPipeline:
             return
         try:
             emb = self.speaker.embed(ctx.clip, self.sample_rate)
-            sid, sim = self.speaker.assign(emb, self.memory.speaker_centroids())
+            sid, sim = self.speaker.assign(emb, self.memory.speaker_centroids(),
+                                           anchor_path=ctx.clip_path)
             ctx.speaker_id = sid
             ctx.speaker_embedding = emb.tolist()
             logger.info("Speaker: %s (cos=%.2f) for %s",
@@ -586,6 +647,11 @@ class TriggerPipeline:
             return
         r = ctx.report
         e = r.emotion
+        pitch_hz = 0.0
+        try:
+            pitch_hz = chorus.estimate_voice_pitch(ctx.clip, self.sample_rate)
+        except Exception:
+            logger.exception("Pitch estimate failed (saving without it)")
         self.memory.add_clip(
             path=ctx.clip_path,
             timestamp=ctx.trigger_time.isoformat(),
@@ -600,6 +666,7 @@ class TriggerPipeline:
             emotion_label=e.label,
             speaker_id=ctx.speaker_id,
             speaker_embedding=ctx.speaker_embedding,
+            pitch_hz=pitch_hz,
         )
         logger.info("Clip SAVED [%s] → %s (score=%.2f, emo=%s, spk=%s)",
                      ctx.phrase_type, ctx.clip_path, r.score, e.label,
@@ -698,13 +765,18 @@ class TriggerPipeline:
             self._react_and_play_file(path, e.valence, e.arousal)
             self.memory.mark_played([path])
             self._spawn_signal_ready(ctx)
-        elif len(ctx.clip) > 0:
+        elif len(ctx.clip) > 0 and self.cfg["playback"].get("echo_own_voice_when_alone", False):
+            # Off by default: with no other voice saved yet, this would play
+            # the visitor's own phrase straight back to them.
             from modules.effects import apply_volume, fade_in, fade_out
             soft = normalize_audio(ctx.clip)
             soft = apply_volume(soft, 0.5)
             soft = fade_in(soft, int(0.2 * self.sample_rate))
             soft = fade_out(soft, int(0.3 * self.sample_rate))
             self._react_and_play_array(soft, e.valence, e.arousal)
+            self._spawn_signal_ready(ctx)
+        else:
+            logger.info("Response: no other voice to play yet — lights only")
             self._spawn_signal_ready(ctx)
 
     def _respond_layered(self, ctx: PipelineContext):
@@ -731,6 +803,7 @@ class TriggerPipeline:
             recent_n=recent_n, random_n=random_n,
             max_layers=n, min_q=min_q,
             chorus_dedup_threshold=dedup_thr,
+            **self._own_voice_kwargs(ctx, live_entries),
         )
         picks = sampled_paths + pinned_paths  # pinned at end → loudest
 
@@ -757,10 +830,12 @@ class TriggerPipeline:
 
         logger.info(
             "Layered picks: %d clips [%d pinned-recent + %d random from %d distinct "
-            "speakers, dropped %d below min_q=%.2f, centroid-dedup rejected %d (cos≥%.2f)]: %s",
+            "speakers, dropped %d below min_q=%.2f, centroid-dedup rejected %d (cos≥%.2f), "
+            "own voice left out: %d speaker(s), pitch bands %s]: %s",
             len(chosen_paths), info["pinned_count"], info["sampled_count"],
             info["distinct_speakers"], info["dropped_low_q"], min_q,
             info["embedding_rejects"], dedup_thr,
+            info["own_voice_speakers"], info["pitch_bands"],
             [p.split("/")[-1] for p in chosen_paths])
 
         mixed = layer_clips(clips_to_layer, self.sample_rate,
@@ -837,218 +912,19 @@ class TriggerPipeline:
                               recent_n: int, random_n: int,
                               max_layers: int, min_q: float,
                               chorus_dedup_threshold: float = 0.0,
+                              **kwargs,
                               ) -> tuple[list[str], list[str], dict]:
-        """Build the layered chorus pick list under the speaker-dedup rule.
-
-        Output is two parallel lists ``(pinned_paths, sampled_paths)``:
-          - ``pinned_paths`` are the first-N most-recent DISTINCT speakers,
-            ordered with the most recent last. Per pinned speaker we play
-            their NEWEST clip (it already cleared the save-threshold gate,
-            so freshness wins). The pinned set ignores ``min_q``.
-          - ``sampled_paths`` are up to ``random_n`` additional speakers,
-            uniformly sampled WITHOUT replacement from every other speaker
-            in the pool (anyone not already pinned). Per sampled speaker we
-            play their HIGHEST-QUALITY clip so the random tail sounds as
-            polished as possible.
-
-        Total layer count is capped at ``max_layers`` and at the number of
-        distinct speakers + fallbacks available. Fallback paths are only
-        appended if the live pool can't fill ``recent_n + random_n``.
-
-        Legacy clips without a ``speaker_id`` are treated as distinct
-        speakers (one slot each) so they don't all collapse into a single
-        chorus position before backfill completes.
-        """
-        # 1. Group live entries by speaker. For each speaker, remember BOTH
-        #    their newest clip (for pinned slots) and their best-quality
-        #    clip (for random slots) so we don't have to re-scan later.
-        by_sid: dict[str, list[ClipEntry]] = {}
-        nospk: list[ClipEntry] = []
-        for c in live_entries:
-            if c.speaker_id:
-                by_sid.setdefault(c.speaker_id, []).append(c)
-            else:
-                nospk.append(c)
-
-        # speakers: (newest_ts, newest_clip, best_clip, sid)
-        speakers: list[tuple[str, ClipEntry, ClipEntry, str]] = []
-        for sid, clips in by_sid.items():
-            newest = max(clips, key=lambda c: c.timestamp)
-            best = max(clips, key=lambda c: (c.score or 0.0, c.timestamp))
-            speakers.append((newest.timestamp, newest, best, sid))
-        # Un-clustered clips each stand alone — newest == best == the clip.
-        for i, c in enumerate(nospk):
-            speakers.append((c.timestamp, c, c, f"__nospk_{i}_{c.path}"))
-
-        # 2. Sort speakers newest-first and apply selection with embedding
-        #    dedup as a runtime safety net. Even when speaker_id clustering
-        #    fragments a person across multiple ids (common for short noisy
-        #    clips), an embedding-cosine check at chorus time rejects any
-        #    candidate too close to anything already selected.
-        speakers.sort(key=lambda x: x[0], reverse=True)
-        recent_n = max(0, recent_n)
-        random_n = max(0, random_n)
-
-        # Build per-speaker centroids (mean of all clips in each cluster,
-        # L2-normalised). The chorus dedup compares each candidate against
-        # the CENTROIDS of already-selected speakers — that's smoother
-        # than pairwise-to-individual-clip because the mean of N noisy
-        # embeddings is closer to the speaker's true voice than any
-        # single one. Critical for legacy short-trimmed clips where
-        # individual embeddings are unstable.
-        import numpy as np
-        centroid_by_sid: dict[str, np.ndarray] = {}
-        if chorus_dedup_threshold > 0:
-            sid_to_embs: dict[str, list[np.ndarray]] = {}
-            for c in live_entries:
-                if c.speaker_id and c.speaker_embedding:
-                    sid_to_embs.setdefault(c.speaker_id, []).append(
-                        np.asarray(c.speaker_embedding, dtype=np.float32))
-            for sid, embs_list in sid_to_embs.items():
-                arr = np.stack(embs_list)
-                mean = arr.mean(axis=0)
-                n_ = float(np.linalg.norm(mean))
-                if n_ > 1e-9:
-                    centroid_by_sid[sid] = (mean / n_).astype(np.float32)
-
-        selected_centroids: list[tuple[str, np.ndarray]] = []  # (sid, centroid)
-        embedding_rejects = 0
-
-        def _too_similar(clip: ClipEntry, sid: str) -> bool:
-            nonlocal embedding_rejects
-            if chorus_dedup_threshold <= 0 or not selected_centroids:
-                return False
-            cand = centroid_by_sid.get(sid)
-            if cand is None:
-                if not clip.speaker_embedding:
-                    return False
-                cand = np.asarray(clip.speaker_embedding, dtype=np.float32)
-            for _, c in selected_centroids:
-                if float(np.dot(cand, c)) >= chorus_dedup_threshold:
-                    embedding_rejects += 1
-                    return True
-            return False
-
-        def _accept(clip: ClipEntry, sid: str):
-            cand = centroid_by_sid.get(sid)
-            if cand is None and clip.speaker_embedding:
-                cand = np.asarray(clip.speaker_embedding, dtype=np.float32)
-            if cand is not None:
-                selected_centroids.append((sid, cand))
-
-        # 2a. Pinned: walk speakers newest-first, take up to recent_n that
-        #     survive the centroid dedup. Speakers skipped here become
-        #     ineligible for the random pool too (their voice is already
-        #     represented by whichever pinned speaker they collided with).
-        pinned_clips: list[ClipEntry] = []
-        pinned_sids: list[str] = []
-        excluded_sids: set[str] = set()
-        for entry in speakers:
-            if len(pinned_clips) >= recent_n:
-                break
-            ts, newest_clip, best_clip, sid = entry
-            if _too_similar(newest_clip, sid):
-                excluded_sids.add(sid)
-                continue
-            _accept(newest_clip, sid)
-            pinned_clips.append(newest_clip)
-            pinned_sids.append(sid)
-
-        # 2b. Random pool: speakers not chosen for pinned AND not embedding-
-        #     excluded by a pinned voice. Gate by min_q on the speaker's
-        #     BEST clip (the one we'd actually play).
-        pinned_sid_set = set(pinned_sids)
-        rest = [e for e in speakers if e[3] not in pinned_sid_set and e[3] not in excluded_sids]
-        qualified_rest = [e for e in rest if (e[2].score or 0.0) >= min_q]
-        dropped_low_q = len(rest) - len(qualified_rest)
-
-        layers_budget = max(0, max_layers - len(pinned_clips))
-        random_budget = min(random_n, layers_budget)
-        sampled_clips: list[ClipEntry] = []
-        if random_budget > 0 and qualified_rest:
-            # Shuffle the qualified pool, then greedily accept up to the
-            # budget while honoring the embedding dedup. The shuffle keeps
-            # selection random; the filter keeps the chorus diverse.
-            candidates = list(qualified_rest)
-            random.shuffle(candidates)
-            for entry in candidates:
-                if len(sampled_clips) >= random_budget:
-                    break
-                _, _, best_clip, sid = entry
-                if _too_similar(best_clip, sid):
-                    continue
-                _accept(best_clip, sid)
-                sampled_clips.append(best_clip)
-
-        # 2c. Underfill relaxation — if strict dedup left the chorus
-        #     unexpectedly thin (e.g. the bucket only has a few
-        #     centroid-similar speakers), relax the dedup threshold by
-        #     1.5× and run one more pass over speakers previously
-        #     excluded. Cap at the original target. Better a slightly
-        #     less diverse chorus than three voices when we asked for
-        #     eight.
-        relax_filled = 0
-        target = recent_n + random_n
-        current = len(pinned_clips) + len(sampled_clips)
-        if (current < target and chorus_dedup_threshold > 0
-                and (excluded_sids or qualified_rest)):
-            relaxed = min(chorus_dedup_threshold * 1.5, 0.7)
-            already_used = {c.path for c in pinned_clips} | {c.path for c in sampled_clips}
-            # Reconsider everything we passed over — pinned-excluded plus
-            # any qualified random candidates that lost the dedup race.
-            second_pass = [e for e in speakers
-                           if e[3] not in pinned_sid_set
-                           and e[2].path not in already_used
-                           and e[1].path not in already_used]
-            random.shuffle(second_pass)
-            for entry in second_pass:
-                if len(pinned_clips) + len(sampled_clips) >= target:
-                    break
-                ts, newest_clip, best_clip, sid = entry
-                if (newest_clip.score or 0.0) < min_q and (best_clip.score or 0.0) < min_q:
-                    continue
-                cand_clip = best_clip if (best_clip.score or 0.0) >= (newest_clip.score or 0.0) else newest_clip
-                # Reuse _too_similar but with the temporarily-relaxed threshold.
-                orig_thr = chorus_dedup_threshold
-                # Inline check at relaxed threshold (don't mutate closure state).
-                emb = (np.asarray(cand_clip.speaker_embedding, dtype=np.float32)
-                       if cand_clip.speaker_embedding else None)
-                too_close = False
-                if emb is not None:
-                    for _, c in selected_centroids:
-                        if float(np.dot(emb, c)) >= relaxed:
-                            too_close = True
-                            break
-                if too_close:
-                    continue
-                _accept(cand_clip, sid)
-                sampled_clips.append(cand_clip)
-                relax_filled += 1
-
-        # ``layer_clips`` treats the LAST element as loudest/centered, so we
-        # output pinned with newest-LAST.
-        pinned_paths = list(reversed([c.path for c in pinned_clips]))
-        sampled_paths: list[str] = [c.path for c in sampled_clips]
-
-        # 4. Top up from fallbacks if the live pool is too small to hit
-        #    recent_n + random_n. Each fallback path is treated as distinct.
-        remaining = (recent_n + random_n) - len(pinned_paths) - len(sampled_paths)
-        remaining = min(remaining, max_layers - len(pinned_paths) - len(sampled_paths))
-        if remaining > 0 and fallback_paths:
-            fb = list(fallback_paths)
-            random.shuffle(fb)
-            sampled_paths.extend(fb[:remaining])
-
-        info = {
-            "distinct_speakers": len(speakers),
-            "pinned_count": len(pinned_paths),
-            "sampled_count": len(sampled_paths),
-            "dropped_low_q": dropped_low_q,
-            "embedding_rejects": embedding_rejects,
-            "relax_filled": relax_filled,
-            "pinned_sids": pinned_sids,
-        }
-        return pinned_paths, sampled_paths, info
+        """Build the layered chorus. Rules live in modules/chorus.py:
+        own-voice exclusion, one clip per speaker with centroid dedup,
+        most-recent OTHER speakers pinned, pitch-stratified random tail,
+        replay cooldown, fallback top-up."""
+        return chorus.build_layered_picks(
+            live_entries, fallback_paths,
+            recent_n=recent_n, random_n=random_n,
+            max_layers=max_layers, min_q=min_q,
+            chorus_dedup_threshold=chorus_dedup_threshold,
+            **kwargs,
+        )
 
     def _weighted_sample(self, items: list, weights: list[float], k: int) -> list:
         """Weighted sample without replacement (Efraimidis-Spirakis). Each
@@ -1089,6 +965,7 @@ class TriggerPipeline:
         e = ctx.report.emotion if ctx.report else None
         bucket = ctx.phrase_type
         bucket_filter = bucket if bucket not in ("ily",) else None
+        own_paths = self._own_voice_paths(ctx)
         if e is not None and self.memory.has_live_clips():
             pool = self.memory.pick_by_emotion(
                 e.valence, e.arousal,
@@ -1096,6 +973,7 @@ class TriggerPipeline:
                 mode="match",
                 phrase_type=bucket_filter,
             )
+            pool = [c for c in pool if c.path not in own_paths]
             if pool:
                 return random.choice(pool).path
         if self.memory.has_live_clips():
@@ -1108,12 +986,26 @@ class TriggerPipeline:
                 recent = [c for c in recent if c.phrase_type == bucket_filter]
             else:
                 recent = [c for c in recent if c.phrase_type not in isolated]
+            recent = [c for c in recent if c.path not in own_paths]
             if recent:
                 return random.choice(recent).path
         fb = self.memory.get_fallback_clips(bucket)
         if fb:
             return random.choice(fb)
         return None
+
+    def _own_voice_paths(self, ctx: PipelineContext) -> set[str]:
+        """Paths of every saved clip that belongs to the current listener."""
+        entries = list(self.memory.clips)
+        groups: dict[str, list[ClipEntry]] = {}
+        for i, c in enumerate(entries):
+            groups.setdefault(c.speaker_id or f"__nospk_{i}", []).append(c)
+        own = chorus.own_voice_groups(
+            groups, ctx.listener_embedding,
+            self.own_voice_threshold, self.own_voice_threshold_recent,
+            chorus.recent_clip_paths(entries, self.own_voice_recent_sec),
+        )
+        return {c.path for k in own for c in groups[k]}
 
     def _react_and_play_file(self, path: str, valence: float, arousal: float,
                               palette: str = "emotion"):

@@ -110,6 +110,12 @@ class Mirror:
                 self.memory.backfill_speakers(self.speaker)
             except Exception:
                 self.logger.exception("Speaker backfill failed (continuing)")
+        # Voice pitch per clip, so the chorus can spread across lower, middle
+        # and higher voices. Only touches clips saved before pitch was stored.
+        try:
+            self.memory.backfill_pitch()
+        except Exception:
+            self.logger.exception("Pitch backfill failed (continuing)")
 
         # Trigger pipeline
         self.pipeline = TriggerPipeline(

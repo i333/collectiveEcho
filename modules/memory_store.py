@@ -41,6 +41,9 @@ class ClipEntry:
     # until backfill assigns ids.
     speaker_id: str = ""
     speaker_embedding: list = field(default_factory=list)
+    # Median voice pitch of the saved phrase (Hz), 0 if unknown. Lets the
+    # chorus spread its random tail across lower, middle and higher voices.
+    pitch_hz: float = 0.0
 
 
 class MemoryStore:
@@ -68,6 +71,10 @@ class MemoryStore:
 
         # Eviction policy: "fifo" (legacy) | "diversity"
         self.eviction_policy = mem.get("eviction_policy", "diversity")
+        # Cluster speakers across every phrase bucket (one id per person,
+        # matching the online assign at save time) instead of per bucket.
+        self.cluster_across_buckets = bool(
+            (cfg.get("speaker", {}) or {}).get("cluster_across_buckets", True))
         self.evict_weight_score = mem.get("evict_weight_score", 0.45)
         self.evict_weight_similarity = mem.get("evict_weight_similarity", 0.35)
         self.evict_weight_age = mem.get("evict_weight_age", 0.20)
@@ -119,35 +126,85 @@ class MemoryStore:
 
     # --- persistence ------------------------------------------------------
 
+    def _backup_path(self) -> str:
+        return self.state_file + ".bak"
+
+    def _read_state_file(self, path: str) -> dict:
+        with open(path, "r") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("clips", []), list):
+            raise ValueError("state file has no clip list")
+        return data
+
     def _load_state(self):
-        if os.path.exists(self.state_file):
+        """Load state.json, falling back to state.json.bak.
+
+        A state file that cannot be parsed (power cut mid-write, disk full)
+        is moved aside as state.json.corrupt-<time> rather than overwritten,
+        so the next save can never erase the only copy of the crowd.
+        """
+        data = None
+        for path in (self.state_file, self._backup_path()):
+            if not os.path.exists(path):
+                continue
             try:
-                with open(self.state_file, "r") as f:
-                    data = json.load(f)
-                thr = data.get("clustering_threshold")
-                if isinstance(thr, (int, float)):
-                    self.clustering_threshold = float(thr)
-                for entry in data.get("clips", []):
-                    if not os.path.exists(entry["path"]):
-                        continue
-                    # Filter to fields ClipEntry knows about, so adding new
-                    # fields later doesn't crash on old state.json
-                    allowed = ClipEntry.__dataclass_fields__.keys()
-                    safe = {k: v for k, v in entry.items() if k in allowed}
-                    self.clips.append(ClipEntry(**safe))
-                logger.info("Loaded %d clips from state (clustering_threshold=%s)",
-                             len(self.clips), self.clustering_threshold)
+                data = self._read_state_file(path)
+                if path != self.state_file:
+                    logger.warning("Loaded clip memory from backup %s", path)
+                break
             except Exception:
-                logger.exception("Failed to load state file")
-                self.clips = []
+                aside = f"{path}.corrupt-{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                logger.exception("State file %s unreadable — moved to %s", path, aside)
+                try:
+                    os.replace(path, aside)
+                except OSError:
+                    logger.exception("Could not move unreadable state file aside")
+        if data is None:
+            return
+        thr = data.get("clustering_threshold")
+        if isinstance(thr, (int, float)):
+            self.clustering_threshold = float(thr)
+        allowed = ClipEntry.__dataclass_fields__.keys()
+        for entry in data.get("clips", []):
+            try:
+                if not os.path.exists(entry["path"]):
+                    continue
+                # Filter to known fields so new fields never crash old files.
+                safe = {k: v for k, v in entry.items() if k in allowed}
+                self.clips.append(ClipEntry(**safe))
+            except Exception:
+                logger.exception("Skipping malformed clip entry in state")
+        logger.info("Loaded %d clips from state (clustering_threshold=%s)",
+                     len(self.clips), self.clustering_threshold)
 
     def _save_state(self):
+        """Write state atomically: temp file → fsync → rotate.
+
+        The previous good file becomes state.json.bak, so a crash at any
+        point leaves at least one complete copy on disk.
+        """
         data = {"clips": [asdict(c) for c in self.clips]}
         if self.clustering_threshold is not None:
             data["clustering_threshold"] = self.clustering_threshold
+        tmp = self.state_file + ".tmp"
         try:
-            with open(self.state_file, "w") as f:
+            d = os.path.dirname(os.path.abspath(self.state_file))
+            os.makedirs(d, exist_ok=True)
+            with open(tmp, "w") as f:
                 json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(self.state_file):
+                os.replace(self.state_file, self._backup_path())
+            os.replace(tmp, self.state_file)
+            try:
+                dfd = os.open(d, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
         except Exception:
             logger.exception("Failed to save state file")
 
@@ -160,7 +217,8 @@ class MemoryStore:
                  dominance: float = 0.5,
                  emotion_label: str = "neutral",
                  speaker_id: str = "",
-                 speaker_embedding: list | None = None):
+                 speaker_embedding: list | None = None,
+                 pitch_hz: float = 0.0):
         entry = ClipEntry(
             path=path,
             timestamp=timestamp,
@@ -175,6 +233,7 @@ class MemoryStore:
             emotion_label=emotion_label,
             speaker_id=speaker_id,
             speaker_embedding=list(speaker_embedding) if speaker_embedding is not None else [],
+            pitch_hz=float(pitch_hz or 0.0),
         )
         self.clips.append(entry)
 
@@ -531,7 +590,6 @@ class MemoryStore:
         Returns a summary {clips_embedded, clips_identified, speakers_total}.
         """
         import numpy as np
-        import soundfile as sf
 
         if not identifier or not getattr(identifier, "enabled", False):
             return {"clips_embedded": 0, "clips_identified": 0, "speakers_total": 0}
@@ -556,6 +614,7 @@ class MemoryStore:
             if not os.path.exists(c.path):
                 continue
             try:
+                import soundfile as sf  # only needed when a clip lacks an embedding
                 audio, sr = sf.read(c.path, dtype="float32")
                 if audio.ndim == 2:
                     audio = audio.mean(axis=1)
@@ -579,7 +638,8 @@ class MemoryStore:
         for c in self.clips:
             if not c.speaker_embedding:
                 continue
-            bucket_to_clips.setdefault(c.phrase_type, []).append(c)
+            key = "all" if self.cluster_across_buckets else c.phrase_type
+            bucket_to_clips.setdefault(key, []).append(c)
 
         for bucket, clips_in_bucket in bucket_to_clips.items():
             if not clips_in_bucket:
@@ -606,6 +666,30 @@ class MemoryStore:
             "clips_identified": identified,
             "speakers_total": speakers_total,
         }
+
+    def backfill_pitch(self) -> int:
+        """Estimate pitch_hz for clips saved before pitch was recorded."""
+        missing = [c for c in self.clips if not c.pitch_hz]
+        if not missing:
+            return 0
+        try:
+            import soundfile as sf
+        except ImportError:
+            logger.warning("Pitch backfill skipped — soundfile unavailable")
+            return 0
+        from modules.chorus import estimate_voice_pitch
+        done = 0
+        for c in missing:
+            try:
+                audio, sr = sf.read(c.path, dtype="float32")
+                c.pitch_hz = estimate_voice_pitch(audio, sr)
+                done += 1
+            except Exception:
+                logger.exception("Pitch backfill failed for %s", c.path)
+        if done:
+            self._save_state()
+        logger.info("Pitch backfill: %d clips", done)
+        return done
 
     # --- selection helpers (continued) -----------------------------------
 
@@ -649,13 +733,11 @@ def _cluster_speakers(clips: list, threshold: float, logger,
     chain of weak links can't drag unrelated clips together. The refine
     step then absorbs noisy outliers via centroid attraction.
 
-    Speaker ids are derived from a hash of each cluster's earliest-by-
-    timestamp clip path, so the same cluster gets the same id across
-    reclusters / restarts. (Eviction of the anchor clip is the only
-    case where the id changes — rare.)
+    Each cluster keeps the speaker_id most of its clips already had, so ids
+    stay put across reclusters / restarts; a cluster with no prior id gets a
+    hash of its earliest-by-timestamp clip path.
     """
     import hashlib
-    import uuid
     import numpy as np
     from scipy.cluster.hierarchy import linkage, fcluster
     from scipy.spatial.distance import squareform
@@ -664,7 +746,9 @@ def _cluster_speakers(clips: list, threshold: float, logger,
     if n == 0:
         return []
     if n == 1:
-        return [f"spk_{uuid.uuid4().hex[:8]}"]
+        # Same stable rule as below: keep its id, else hash the clip path.
+        return [getattr(clips[0], "speaker_id", "") or
+                f"spk_{hashlib.sha1(clips[0].path.encode('utf-8')).hexdigest()[:8]}"]
 
     embs = np.stack([
         np.asarray(c.speaker_embedding, dtype=np.float32) for c in clips
@@ -690,52 +774,93 @@ def _cluster_speakers(clips: list, threshold: float, logger,
         # enough to absorb noisy clips that didn't make the initial cut.
         refinement_min_sim = max(0.15, threshold - 0.10)
 
-    for iteration in range(max_iterations):
-        # Compute L2-normalised centroids per cluster
-        unique = np.unique(labels)
-        centroids = np.zeros((len(unique), embs.shape[1]), dtype=np.float32)
-        label_index = {int(lbl): i for i, lbl in enumerate(unique)}
-        for lbl in unique:
-            mask = labels == lbl
-            mean = embs[mask].mean(axis=0)
-            n_ = np.linalg.norm(mean)
-            if n_ > 1e-9:
-                mean = mean / n_
-            centroids[label_index[int(lbl)]] = mean
-
-        # For each clip, find the closest centroid AMONG CLUSTERS IT
-        # ISN'T ALREADY IN. Without this, a singleton's "best centroid"
-        # is itself (sim=1.0) and the refinement never triggers a move.
-        clip_to_centroid = embs @ centroids.T  # N x K
-        for i in range(n):
-            clip_to_centroid[i, label_index[int(labels[i])]] = -1.0
-        best_idx = np.argmax(clip_to_centroid, axis=1)
-        best_sim = clip_to_centroid[np.arange(n), best_idx]
-
-        new_labels = labels.copy()
-        for i in range(n):
-            if best_sim[i] >= refinement_min_sim:
-                new_labels[i] = unique[best_idx[i]]
-        changed = int((new_labels != labels).sum())
-        labels = new_labels
-        if changed == 0:
-            break
+    labels, iterations = _refine_labels(embs, labels, refinement_min_sim,
+                                        max_iterations=max_iterations)
 
     refined_n = len(set(labels))
     logger.info(
         "Speaker clustering [%s]: %d clips → %d clusters (avg-link cut %.2f → "
         "centroid-refine min_sim %.2f, %d iters reduced %d→%d clusters)",
         bucket_label, n, refined_n, threshold, refinement_min_sim,
-        iteration + 1, initial_n, refined_n,
+        iterations, initial_n, refined_n,
     )
 
-    # Map scipy label ints to STABLE speaker_ids — each cluster's id is
-    # a hash of its earliest-by-timestamp member's path, so the same
-    # cluster lands on the same id across reclusters / restarts.
+    # Map cluster labels to STABLE speaker_ids. A cluster keeps the id most
+    # of its clips already carried (biggest clusters claim first), so a
+    # visitor's id survives restarts even after their first clip is evicted
+    # or a new clip joins. A cluster with no prior id gets a hash of its
+    # earliest-by-timestamp clip path, which is also the id a brand-new
+    # speaker is given at save time (SpeakerIdentifier.assign).
+    from collections import Counter
+    by_label: dict[int, list[int]] = {}
+    for i, l in enumerate(labels):
+        by_label.setdefault(int(l), []).append(i)
     label_to_sid: dict[int, str] = {}
-    for lbl in set(int(x) for x in labels):
-        members = [i for i, l in enumerate(labels) if int(l) == lbl]
-        anchor = min(members, key=lambda i: clips[i].timestamp)
-        h = hashlib.sha1(clips[anchor].path.encode("utf-8")).hexdigest()[:8]
-        label_to_sid[lbl] = f"spk_{h}"
+    used: set[str] = set()
+    for lbl, members in sorted(by_label.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        prior = Counter(getattr(clips[i], "speaker_id", "") or "" for i in members)
+        prior.pop("", None)
+        sid = next((p for p, _ in sorted(prior.items(), key=lambda kv: (-kv[1], kv[0]))
+                    if p not in used), None)
+        if sid is None:
+            anchor = min(members, key=lambda i: clips[i].timestamp)
+            sid = f"spk_{hashlib.sha1(clips[anchor].path.encode('utf-8')).hexdigest()[:8]}"
+            if sid in used:  # anchor hash already kept by a bigger cluster
+                sid = f"spk_{hashlib.sha1((clips[anchor].path + '#').encode('utf-8')).hexdigest()[:8]}"
+        used.add(sid)
+        label_to_sid[lbl] = sid
     return [label_to_sid[int(lbl)] for lbl in labels]
+
+
+def _refine_labels(embs, labels, min_sim: float, max_iterations: int = 10):
+    """Move each clip to the speaker centroid it fits best.
+
+    A clip moves only when another cluster's centroid is closer to it than
+    its OWN cluster's centroid computed without the clip itself (leave-one-
+    out, so a singleton's "own" similarity is not a trivial 1.0), and that
+    other centroid clears ``min_sim``. Updates are applied one clip at a
+    time with running sums, so every move strictly improves fit and the loop
+    settles instead of flipping clips back and forth between restarts.
+
+    Returns (labels, iterations_run).
+    """
+    import numpy as np
+    labels = np.asarray(labels).copy()
+    n = len(labels)
+    if n < 2:
+        return labels, 0
+    sums: dict = {}
+    counts: dict = {}
+    for i in range(n):
+        lbl = int(labels[i])
+        sums[lbl] = sums.get(lbl, 0) + embs[i]
+        counts[lbl] = counts.get(lbl, 0) + 1
+
+    def _cos(v, s):
+        nv = float(np.linalg.norm(s))
+        return float(np.dot(v, s) / nv) if nv > 1e-9 else -1.0
+
+    iterations = 0
+    for iterations in range(1, max_iterations + 1):
+        moved = 0
+        for i in range(n):
+            x = embs[i]
+            own = int(labels[i])
+            own_sim = _cos(x, sums[own] - x) if counts[own] > 1 else -1.0
+            best_lbl, best_sim = own, own_sim
+            for lbl, sm in sums.items():
+                if lbl == own or counts[lbl] == 0:
+                    continue
+                sim = _cos(x, sm)
+                if sim > best_sim:
+                    best_lbl, best_sim = lbl, sim
+            if best_lbl != own and best_sim >= min_sim and best_sim > own_sim + 1e-6:
+                sums[own] = sums[own] - x
+                counts[own] -= 1
+                sums[best_lbl] = sums[best_lbl] + x
+                counts[best_lbl] += 1
+                labels[i] = best_lbl
+                moved += 1
+        if moved == 0:
+            break
+    return labels, iterations
