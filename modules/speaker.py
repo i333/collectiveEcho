@@ -13,6 +13,7 @@ The model and threshold are configured under config.yaml `speaker:`.
 from __future__ import annotations
 
 import logging
+import hashlib
 import uuid
 
 import numpy as np
@@ -101,23 +102,29 @@ class SpeakerIdentifier:
         return emb
 
     def assign(self, embedding: np.ndarray,
-                centroids: list[tuple[str, np.ndarray]]) -> tuple[str, float]:
+                centroids: list[tuple[str, np.ndarray]],
+                anchor_path: str | None = None) -> tuple[str, float]:
         """Return (speaker_id, best_similarity).
 
         Picks the existing speaker whose centroid is closest in cosine space
         if that distance clears `similarity_threshold`; otherwise mints a new
-        UUID-based id.
+        id. When `anchor_path` (the clip being saved) is given, the new id is
+        derived from it with the same rule the startup re-clustering uses
+        (hash of the cluster's earliest clip path), so a new visitor keeps
+        the same id after the next restart instead of being renamed.
         """
         if not centroids:
-            return self._new_id(), 0.0
+            return self._new_id(anchor_path), 0.0
         best_id, best_sim = max(
             ((sid, _cosine(embedding, c)) for sid, c in centroids),
             key=lambda x: x[1],
         )
         if best_sim >= self.similarity_threshold:
             return best_id, best_sim
-        return self._new_id(), best_sim
+        return self._new_id(anchor_path), best_sim
 
     @staticmethod
-    def _new_id() -> str:
+    def _new_id(anchor_path: str | None = None) -> str:
+        if anchor_path:
+            return f"spk_{hashlib.sha1(anchor_path.encode('utf-8')).hexdigest()[:8]}"
         return f"spk_{uuid.uuid4().hex[:8]}"

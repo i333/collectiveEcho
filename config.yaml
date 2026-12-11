@@ -236,6 +236,25 @@ speaker:
   # avg <0.15) apart.
   similarity_threshold: 0.30
   savedir: models/speaker_ecapa_voxceleb
+  # Cluster one id per PERSON across every phrase bucket (matches how a new
+  # clip is assigned at save time). false = old per-bucket clustering.
+  cluster_across_buckets: true
+
+  # === Own-voice exclusion (a visitor never hears themselves) ===
+  # Embed the pre-buffer (the phrase just spoken) BEFORE the chorus plays,
+  # then leave out every saved speaker that matches it. Costs one ECAPA
+  # pass (~100-200 ms on the Orin CPU) before the response starts.
+  identify_before_response: true
+  # Cosine at or above which a saved speaker counts as the listener. Same
+  # scale as similarity_threshold: same-person pairs here run ~0.30-0.65,
+  # different visitors usually under 0.15. Lower = stricter exclusion.
+  own_voice_threshold: 0.30
+  # Looser bar for clips saved in the last own_voice_recent_sec seconds:
+  # someone heard a minute ago is very likely still at the mirror.
+  own_voice_threshold_recent: 0.20
+  # If the encoder is off or fails, every speaker saved in this window is
+  # left out instead (time-only guard). 0 disables the window.
+  own_voice_recent_sec: 60
 
 # Emotion backend — "prosody" (CPU, no deps) or "wav2vec_ser" (Jetson GPU)
 emotion:
@@ -291,6 +310,16 @@ playback:
   # contributors earned their spot via the save_threshold gate). Save bar
   # is 0.4; setting this higher keeps the random part of the chorus tighter.
   layered_min_quality: 0.5
+  # Voice variety: the random part of the chorus is spread across pitch
+  # bands split at these edges (Hz). Defaults give three bands: lower
+  # voices (<150), middle (150-210) and higher voices (>210). [] = off.
+  chorus_pitch_bands_hz: [150, 210]
+  # Speakers played within this many seconds go to the back of the random
+  # queue so the crowd rotates between visits. 0 = off.
+  chorus_replay_cooldown_sec: 180
+  # When nobody else has been saved yet, play the visitor's own phrase back
+  # softly (old behaviour). false = lights only until another voice exists.
+  echo_own_voice_when_alone: false
   # DEPRECATED — preserved for back-compat. The new speaker-dedup chorus
   # uses uniform random selection of distinct speakers; quality weighting
   # happens implicitly via the per-speaker best-clip pick. Adjust

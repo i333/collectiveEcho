@@ -458,3 +458,36 @@ DeepFilterNet 2 as a deeper upgrade is queued for after the GPU stack lands.
 - **Speaker embeddings (ECAPA-TDNN)** + **diarization** — deferred from earlier scoping. Can layer on after the V2 base is validated.
 - **WLED palette presets per emotion period** — design 4–6 palettes (intimate/warm/cool/excited/melancholic) and have `WLEDRealtime` cross-fade between them as `(valence, arousal)` drifts during playback.
 
+
+---
+
+## Session: 2026-12-11 (collective echo: own voice + stability across restarts)
+
+### Problems found
+
+1. **Visitors heard their own voice, often loudest.** The layered chorus plays before the new clip is identified, and it pins the most recent distinct speakers with the newest one loudest and centred. When someone says the phrase two or three times in a row, the "newest speaker" is them. The single-clip path fell back to the newest live clip (usually theirs), and the intimate path replayed the clip just captured.
+2. **Speaker ids moved between restarts.** The centroid-refinement step moved a clip to another speaker whenever that speaker cleared the minimum similarity, even if its own speaker was closer, so clips flip-flopped. New speakers got a random id at save time and a different (path-hash) id at the next start-up. Start-up clustering ran per phrase bucket while save-time matching was global.
+3. **state.json could be lost.** Saves wrote the file in place, and a load error set the memory to empty, so the next save overwrote the damaged file.
+4. **Random layers ignored voice range.** The tail was uniform, so a mostly-low-voiced memory gave mostly low choruses.
+
+### Changes
+
+- `modules/chorus.py` (new, numpy only): own-voice detection, pitch estimate, chorus builder.
+- `pipeline.py`: embeds the phrase just spoken (pre-buffer) before responding and leaves out every saved speaker that matches it (cos ≥ 0.30, or ≥ 0.20 for clips from the last 60 s). If the encoder is off, every speaker saved in the last 60 s is left out instead. No newest-clip fallback; the intimate path no longer replays the visitor's own clip unless `playback.echo_own_voice_when_alone: true`.
+- Random tail spreads across pitch bands (below 150 Hz / 150–210 / above 210) and rotates clips played in the last 3 minutes to the back. Each new clip stores `pitch_hz`; older clips are back-filled at start-up.
+- `memory_store.py`: refinement only moves a clip when another speaker is strictly closer than its own (converges); clusters keep the id most of their clips already had; one clustering pass across all buckets; atomic saves with `state.json.bak`, and a damaged file is moved aside and the backup loaded.
+- `speaker.py`: a new speaker's id is the hash of its first clip path, the same rule start-up clustering uses.
+
+### Testing
+
+`python3 -m pytest tests/ -q` (13 checks) and `scripts/simulate_echo_sessions.py`, which plays synthetic visitors (same-person cosine ~0.33, strangers ~0.12, the spread this room's notes report) through 3,000 triggers with a restart every 100:
+
+| | before | after |
+|---|---|---|
+| Echoes containing the listener's own voice | 56.8% | 2.8% |
+| Own voice as the loudest, centred layer | 50.5% | 1.5% |
+| Pitch bands per chorus (pool has all 3) | 2.75 | 2.98 |
+| Settled clips whose speaker id changed at a restart | 66% | 28% |
+| Clips lost across 30 restarts | 0 | 0 |
+
+The remaining own-voice cases are clips where the synthetic voices overlap; real ECAPA embeddings should separate better. Not yet tried on the Jetson with the real mic and model.
